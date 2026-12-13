@@ -1,0 +1,68 @@
+name: Gerar APK
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Abrir o onyx.zip
+        run: unzip -o onyx.zip
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+      - name: Criar base do projeto Android
+        run: flutter create --platforms=android --org com.onyx --project-name onyx_app build_app
+      - name: Copiar arquivos do Onyx e ajustar o Android
+        env:
+          SITE: https://onyxchamadas.netlify.app
+        run: |
+          test -n "$SITE" || { echo "Falta a variavel ONYX_SITE"; exit 1; }
+          rm -rf build_app/test
+          cp -r icone/. build_app/android/app/src/main/res/
+          cp pubspec.yaml build_app/pubspec.yaml
+          cp -r lib/. build_app/lib/
+          sed -i 's/minSdk = flutter.minSdkVersion/minSdk = 26/; s/minSdkVersion flutter.minSdkVersion/minSdkVersion 26/' build_app/android/app/build.gradle* || true
+          python3 - <<'EOF2'
+          p = 'build_app/android/app/src/main/AndroidManifest.xml'
+          s = open(p).read()
+          perms = ''.join('<uses-permission android:name="android.permission.%s" />\n' % n for n in [
+              'INTERNET', 'CAMERA', 'RECORD_AUDIO', 'MODIFY_AUDIO_SETTINGS', 'ACCESS_NETWORK_STATE',
+              'CHANGE_NETWORK_STATE', 'REQUEST_IGNORE_BATTERY_OPTIMIZATIONS', 'FOREGROUND_SERVICE', 'FOREGROUND_SERVICE_MEDIA_PROJECTION', 'WAKE_LOCK'])
+          svc = '<service android:name="de.julianassmann.flutter_background.IsolateHolderService" android:enabled="true" android:exported="false" android:foregroundServiceType="mediaProjection" />\n'
+          import re
+          import os
+          host = os.environ['SITE'].split('//')[-1].split('/')[0]
+          link = ('<meta-data android:name="flutter_deeplinking_enabled" android:value="false" />\n'
+                  '<intent-filter android:autoVerify="true"><action android:name="android.intent.action.VIEW" />'
+                  '<category android:name="android.intent.category.DEFAULT" /><category android:name="android.intent.category.BROWSABLE" />'
+                  '<data android:scheme="https" android:host="%s" /></intent-filter>\n' % host)
+          s = s.replace('</activity>', link + '</activity>', 1)
+          s = s.replace('<application', perms + '<application', 1)
+          s = s.replace('</application>', svc + '</application>', 1)
+          s = s.replace('android:label="onyx_app"', 'android:label="Onyx Streaming"')
+          open(p, 'w').write(s)
+          EOF2
+      - name: Compilar APK
+        env:
+          SITE: https://onyxchamadas.netlify.app
+        run: cd build_app && flutter pub get && flutter build apk --release --dart-define=SITE="${SITE%/}"
+      - name: Assinar com a chave fixa do Onyx
+        env:
+          KEY: ${{ secrets.ONYX_KEYSTORE }}
+          SENHA: ${{ secrets.ONYX_SENHA }}
+        run: |
+          test -n "$KEY" || { echo "Falta o secret ONYX_KEYSTORE"; exit 1; }
+          echo "$KEY" | base64 -d > /tmp/onyx.p12
+          BT=$(ls -d $ANDROID_HOME/build-tools/* | sort -V | tail -1)
+          $BT/apksigner sign --ks /tmp/onyx.p12 --ks-pass env:SENHA --out onyx.apk build_app/build/app/outputs/flutter-apk/app-release.apk
+      - uses: actions/upload-artifact@v4
+        with:
+          name: onyx-apk
+          path: onyx.apk
